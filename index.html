@@ -1,399 +1,613 @@
 <!doctype html>
-<html lang="ja">
+<html lang="ja" data-theme="day">
 <head>
   <meta charset="utf-8" />
-  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover" />
   <title>24h Day Timer</title>
-  <style>
-    :root{
-      --text: #0f172a;
-      --muted: rgba(15,23,42,.62);
+  <meta name="description" content="今日の残り時間を 24 時間の円で表示するタイマー" />
+  <script>
+    // ── 色と時間帯の設定 ───────────────────────────────
+    // 24 時間で色相環をちょうど一周する。円グラフがそのまま色の輪になる。
+    // 夜は藍、朝は水色〜緑、昼は黄、夕方は橙〜紅、夜更けに紫へ戻る。
+    // 明るさは色ごとに自然に見える値にそろえ（黄は明るく、青は少し暗く）、あいだは途切れなく補間する。
+    // 21:00〜6:00 は画面全体を夜用の暗い配色にする。
+    const NIGHT_START_H = 21;
+    const NIGHT_END_H = 6;
 
-      --baseTop: rgba(255,255,255,1);
-      --baseBottom: rgba(255,255,255,.86);
+    // t: 時刻（時）、l・c・h: OKLCH の明るさ・彩度・色相（h は補間のため一方向に連続した値）
+    const HUES = [
+      { t: 0,  l: 0.60, c: 0.130, h: 285,  name: "藍" },
+      { t: 3,  l: 0.64, c: 0.120, h: 250,  name: "青" },
+      { t: 6,  l: 0.74, c: 0.110, h: 205,  name: "水色" },
+      { t: 9,  l: 0.80, c: 0.130, h: 150,  name: "若葉" },
+      { t: 12, l: 0.88, c: 0.150, h: 100,  name: "黄" },
+      { t: 15, l: 0.80, c: 0.150, h: 65,   name: "山吹" },
+      { t: 18, l: 0.70, c: 0.170, h: 35,   name: "橙" },
+      { t: 21, l: 0.64, c: 0.170, h: -5,   name: "紅" },
+      { t: 24, l: 0.60, c: 0.130, h: -75,  name: "藍" },
+    ];
 
-      --card: rgba(255,255,255,.90);
-      --cardBorder: rgba(15,23,42,.06);
-      --shadow: rgba(2,6,23,.07);
-
-      --track: rgba(15,23,42,.06);
-      --tick: rgba(15,23,42,.14);
-      --tickStrong: rgba(15,23,42,.32);
-
-      --knobFill: rgba(15,23,42,.22);
-      --knobHighlight: rgba(255,255,255,.68);
-      --softFlood: rgba(0,0,0,.08);
-
-      /* ここはJSで動的に差し替える */
-      --accent: #93c5fd;       /* fill */
-      --accentEdge: rgba(59,130,246,.18); /* ring edge */
-
-      --hand: rgba(17,24,39,.75);
+    function hueIndex(hours){
+      let i = 0;
+      while (i < HUES.length - 2 && hours >= HUES[i + 1].t) i++;
+      return i;
     }
 
-    @media (prefers-color-scheme: dark){
-      :root{
-        /* 常にライト表示に固定するため、上書きしても値は同じにする */
-        --text: #0f172a;
-        --muted: rgba(15,23,42,.62);
+    // その時刻の色
+    function colorAt(hours){
+      const i = hueIndex(hours);
+      const p0 = HUES[i], p1 = HUES[i + 1];
+      const f = (hours - p0.t) / (p1.t - p0.t);
+      const h = p0.h + (p1.h - p0.h) * f;
+      return {
+        l: p0.l + (p1.l - p0.l) * f,
+        c: p0.c + (p1.c - p0.c) * f,
+        h: ((h % 360) + 360) % 360,
+      };
+    }
 
-        --baseTop: rgba(255,255,255,1);
-        --baseBottom: rgba(255,255,255,.86);
+    // いちばん近い色の名前（読み上げ用）
+    function colorNameAt(hours){
+      const i = hueIndex(hours);
+      return (hours - HUES[i].t) < (HUES[i + 1].t - hours) ? HUES[i].name : HUES[i + 1].name;
+    }
 
-        --card: rgba(255,255,255,.90);
-        --cardBorder: rgba(15,23,42,.06);
-        --shadow: rgba(2,6,23,.07);
+    // 画面に塗る色。夜は少しだけ明るさと彩度を抑える（下げすぎると黄が濁るので控えめに）。
+    function fillFor(p, night){
+      return night ? { l: p.l * 0.88, c: p.c * 0.85, h: p.h } : p;
+    }
 
-        --track: rgba(15,23,42,.06);
-        --tick: rgba(15,23,42,.14);
-        --tickStrong: rgba(15,23,42,.32);
+    function oklch(p){
+      return `oklch(${p.l.toFixed(3)} ${p.c.toFixed(3)} ${p.h.toFixed(1)})`;
+    }
 
-        --hand: rgba(17,24,39,.75);
+    function hoursOf(date){
+      return date.getHours() + date.getMinutes() / 60 + date.getSeconds() / 3600;
+    }
 
-        --knobFill: rgba(15,23,42,.22);
-        --knobHighlight: rgba(255,255,255,.68);
-        --softFlood: rgba(0,0,0,.08);
-      }
+    function isNight(hours){
+      return hours >= NIGHT_START_H || hours < NIGHT_END_H;
+    }
+
+    function applyPhase(date){
+      const hours = hoursOf(date);
+      const p = colorAt(hours);
+      const night = isNight(hours);
+      const fill = fillFor(p, night);
+      // ボタンなどの差し色：明るい色なら濃く、暗い色なら明るく
+      const rim = night
+        ? { l: fill.l + 0.20, c: p.c, h: p.h }
+        : (p.l >= 0.6 ? { l: p.l - 0.22, c: p.c + 0.02, h: p.h } : { l: p.l + 0.22, c: p.c * 0.8, h: p.h });
+
+      const root = document.documentElement;
+      root.style.setProperty("--accent", oklch(p));
+      root.style.setProperty("--fill", oklch(fill));
+      root.style.setProperty("--rim", oklch(rim));
+      root.style.setProperty("--hue", p.h.toFixed(1));   // 背景のうっすらした色味
+      root.dataset.theme = night ? "night" : "day";
+      return { night, name: colorNameAt(hours) };
+    }
+
+    // 最初の描画より前に色と配色を決めておく（読み込み時に色がフェードしないように）
+    applyPhase(new Date());
+  </script>
+  <style>
+    :root{
+      --hue: 240;
+      --accent: oklch(0.30 0.07 272);
+      --fill: oklch(0.60 0.13 285);
+      --rim: oklch(0.52 0.056 272);
+
+      --canvas: oklch(0.972 0.012 var(--hue));
+      --surface: oklch(1 0 0);
+      --border: oklch(0.915 0.012 var(--hue));
+      --shadow: oklch(0.35 0.04 var(--hue) / 0.10);
+      --hover: oklch(0.955 0.012 var(--hue));
+
+      --text: oklch(0.24 0.03 262);
+      --text-2: oklch(0.45 0.025 262);
+
+      --plate: oklch(1 0 0);
+      --plate-edge: oklch(0.975 0.008 var(--hue));
+      --track: oklch(0.94 0.01 var(--hue));
+      --tick: oklch(0.80 0.012 262);
+      --tick-strong: oklch(0.52 0.02 262);
+      --label: oklch(0.40 0.025 262);
+      --hand: oklch(0.24 0.03 262);
+      --focus: var(--rim);
+
+      color-scheme: light;
+    }
+
+    :root[data-theme="night"]{
+      --canvas: oklch(0.17 0.018 var(--hue));
+      --surface: oklch(0.215 0.02 var(--hue));
+      --border: oklch(1 0 0 / 0.08);
+      --shadow: oklch(0 0 0 / 0.40);
+      --hover: oklch(0.26 0.02 var(--hue));
+
+      --text: oklch(0.94 0.01 var(--hue));
+      --text-2: oklch(0.76 0.015 var(--hue));
+
+      --plate: oklch(0.255 0.02 var(--hue));
+      --plate-edge: oklch(0.235 0.02 var(--hue));
+      --track: oklch(0.30 0.02 var(--hue));
+      --tick: oklch(0.42 0.015 var(--hue));
+      --tick-strong: oklch(0.68 0.02 var(--hue));
+      --label: oklch(0.80 0.015 var(--hue));
+      --hand: oklch(0.96 0.01 var(--hue));
+      color-scheme: dark;
     }
 
     *{ box-sizing: border-box; }
 
+    html, body{ margin: 0; }
+
     body{
-      margin:0; height:100vh; display:grid; place-items:center;
-      font-family: system-ui, -apple-system, "Segoe UI", sans-serif;
-      background:
-        radial-gradient(1200px 800px at 20% 10%, rgba(147,197,253,.14), transparent 62%),
-        radial-gradient(900px 700px at 80% 30%, rgba(167,139,250,.10), transparent 62%),
-        linear-gradient(180deg, #ffffff 0%, #f8fafc 45%, #ffffff 100%);
+      min-height: 100vh;
+      min-height: 100dvh;
+      display: grid;
+      place-items: center;
+      padding: max(16px, env(safe-area-inset-top)) max(16px, env(safe-area-inset-right))
+               max(16px, env(safe-area-inset-bottom)) max(16px, env(safe-area-inset-left));
+      font-family: system-ui, -apple-system, "Hiragino Sans", "Hiragino Kaku Gothic ProN", "Noto Sans JP", "Segoe UI", sans-serif;
+      background: var(--canvas);
       color: var(--text);
+      -webkit-font-smoothing: antialiased;
     }
 
-    @media (prefers-color-scheme: dark){
-      body{
-        /* 背景は常にライト（明るい） */
-        background:
-          radial-gradient(1200px 800px at 20% 10%, rgba(147,197,253,.14), transparent 62%),
-          radial-gradient(900px 700px at 80% 30%, rgba(167,139,250,.10), transparent 62%),
-          linear-gradient(180deg, #ffffff 0%, #f8fafc 45%, #ffffff 100%);
-      }
+    ::selection{ background: color-mix(in oklch, var(--accent) 35%, var(--surface)); color: var(--text); }
+
+    .sr-only{
+      position: absolute; width: 1px; height: 1px; padding: 0; margin: -1px;
+      overflow: hidden; clip: rect(0 0 0 0); white-space: nowrap; border: 0;
     }
 
+    /* ── カード ───────────────────────── */
     .wrap{
-      display:grid; gap:16px; justify-items:center;
-      padding: 18px 18px 14px;
-      background: var(--card);
-      border: 1px solid var(--cardBorder);
+      --dial: clamp(220px, min(72vw, 50dvh), 380px);
+      display: grid;
+      grid-template-areas:
+        "head"
+        "dial"
+        "readout";
+      justify-items: center;
+      padding: 22px 28px 24px;
+      background: var(--surface);
+      border: 1px solid var(--border);
       border-radius: 22px;
       box-shadow: 0 18px 50px var(--shadow);
-      backdrop-filter: blur(10px);
     }
 
-    svg{
-      width: clamp(280px, 60vw, 360px);
-      height: clamp(280px, 60vw, 360px);
-    }
-
-    /* SVG側：色差し替え時に自然に馴染ませる */
-    #elapsedSector{ transition: fill 220ms ease; }
-    #accentEdgeRing{ transition: stroke 220ms ease; }
-
-    .clock{
-      text-align:center;
+    .head{
+      grid-area: head;
+      margin: 0 0 12px;
       font-size: 15px;
-      color: var(--muted);
+      color: var(--text-2);
       font-variant-numeric: tabular-nums;
-      letter-spacing: .04em;
+      letter-spacing: 0.02em;
     }
-    .clock .now{
-      font-size: clamp(20px, 3.2vw, 24px);
-      color: var(--text);
+    .head time + time{ margin-left: 0.6em; color: var(--text); font-weight: 500; }
+
+    .dial{
+      grid-area: dial;
+      display: block;
+      width: var(--dial);
+      height: var(--dial);
+    }
+
+    .readout{
+      grid-area: readout;
+      display: grid;
+      justify-items: center;
+      width: var(--dial);
+      margin-top: 18px;
+    }
+
+    /* ── 残り時間（主役） ───────────────────── */
+    .remaining{
+      margin: 0;
+      display: flex;
+      align-items: baseline;
+      gap: 0.35em;
+      font-variant-numeric: tabular-nums;
+      line-height: 1;
+    }
+    .remaining-label{
+      font-size: 17px;
       font-weight: 500;
-      margin-left: 6px;
+      color: var(--text-2);
+    }
+    .remaining-time{
+      font-size: clamp(44px, 12vw, 60px);
+      font-weight: 650;
+      letter-spacing: -0.02em;
+      color: var(--text);
     }
 
-    .meta{ text-align:center; }
-    .time{
-      font-size: clamp(28px, 4.4vw, 40px);
+    .elapsed{
+      margin: 10px 0 0;
+      font-size: 15px;
+      color: var(--text-2);
       font-variant-numeric: tabular-nums;
-      letter-spacing: .02em;
-      /* ちょいグラデでモダン寄せ */
-      background-image: linear-gradient(180deg, rgba(15,23,42,.98), rgba(15,23,42,.62));
-      -webkit-background-clip: text;
-      background-clip: text;
-      color: transparent;
     }
-    .pct{
+    .elapsed strong{ color: var(--text); font-weight: 600; }
+
+    /* ── 一日の色のグラデーション ───────────────── */
+    .legend{
+      width: 100%;
+      margin: 24px 0 0;
+    }
+    .legend-bar{
+      position: relative;
+      height: 12px;
+      border-radius: 6px;
+      background: var(--sky);
+      box-shadow: inset 0 0 0 1px oklch(0 0 0 / 0.06);
+    }
+    :root[data-theme="night"] .legend-bar{ box-shadow: inset 0 0 0 1px oklch(1 0 0 / 0.12); }
+    /* まだ来ていない時間はうっすら */
+    .legend-future{
+      position: absolute;
+      top: 0; right: 0; bottom: 0;
+      border-radius: 0 6px 6px 0;
+      background: var(--surface);
+      opacity: 0.6;
+    }
+    .legend-now{
+      position: absolute;
+      top: -4px;
+      width: 3px;
+      height: 20px;
+      margin-left: -1.5px;
+      border-radius: 1.5px;
+      background: var(--text);
+      box-shadow: 0 0 0 2px var(--surface);
+    }
+    .legend-scale{
+      position: relative;
+      height: 18px;
+      margin-top: 7px;
+      font-size: 12px;
+      color: var(--text-2);
+      font-variant-numeric: tabular-nums;
+    }
+    .legend-scale span{ position: absolute; top: 0; white-space: nowrap; }
+    .legend-scale .at-start{ left: 0; }
+    .legend-scale .at-end{ right: 0; }
+
+    /* ── 画面をつけたままにする ───────────────── */
+    .wake{
+      margin-top: 18px;
+      display: inline-flex;
+      align-items: center;
+      gap: 9px;
+      min-height: 40px;
+      padding: 8px 16px 8px 13px;
+      font: inherit;
       font-size: 14px;
-      color: var(--muted);
+      color: var(--text-2);
+      background: transparent;
+      border: 1px solid var(--border);
+      border-radius: 999px;
+      cursor: pointer;
+    }
+    .wake[hidden]{ display: none; }
+    .wake::before{
+      content: "";
+      width: 9px; height: 9px;
+      border-radius: 50%;
+      border: 1.5px solid currentColor;
+    }
+    .wake:hover{ background: var(--hover); color: var(--text); }
+    .wake[aria-pressed="true"]{ color: var(--text); border-color: var(--rim); }
+    .wake[aria-pressed="true"]::before{ background: var(--rim); border-color: var(--rim); }
+    .wake:disabled{ cursor: default; opacity: 0.7; }
+    .wake:focus-visible{ outline: 2px solid var(--focus); outline-offset: 3px; }
+
+    /* ── 円グラフ（SVG） ─────────────────── */
+    .plate-shadow{ fill: var(--plate-edge); }
+    .plate{ fill: var(--plate); }
+    .track{ fill: none; stroke: var(--track); stroke-width: 14; }
+    .tick{ stroke: var(--tick); stroke-width: 1.2; stroke-linecap: round; }
+    .tick.is-strong{ stroke: var(--tick-strong); stroke-width: 2.2; }
+    #elapsedSector{ fill: var(--fill); }
+    .hour-label{
+      font-size: 11px;
+      font-weight: 500;
+      fill: var(--label);
       font-variant-numeric: tabular-nums;
     }
+    .hour-label.is-cardinal{ font-weight: 700; fill: var(--text); }
+    .hand-halo{ stroke: var(--plate); stroke-width: 6; stroke-linecap: round; }
+    .hand{ stroke: var(--hand); stroke-width: 2.6; stroke-linecap: round; }
 
-    @media (prefers-color-scheme: dark){
-      .time{
-        /* ライト表示固定 */
-        background-image: linear-gradient(180deg, rgba(15,23,42,.98), rgba(15,23,42,.62));
+    /* 時間帯が切り替わるときだけ、ゆっくり色を移す（読み込み時は動かさない） */
+    .is-ready body,
+    .is-ready .wrap,
+    .is-ready .plate,
+    .is-ready .plate-shadow,
+    .is-ready .track{
+      transition: background-color 900ms cubic-bezier(.16,1,.3,1),
+                  fill 900ms cubic-bezier(.16,1,.3,1),
+                  stroke 900ms cubic-bezier(.16,1,.3,1),
+                  border-color 900ms cubic-bezier(.16,1,.3,1);
+    }
+    @media (prefers-reduced-motion: reduce){
+      .is-ready *{ transition: none !important; }
+    }
+
+    /* ── スマホ縦：カードの枠を外して円を大きく ───── */
+    @media (max-width: 520px){
+      .wrap{
+        --dial: clamp(220px, min(86vw, 52dvh), 380px);
+        padding: 0;
+        background: none;
+        border: 0;
+        box-shadow: none;
       }
     }
 
-    .hourLabel{
-      font-size: 11px;          /* 小さめ */
-      font-weight: 400;         /* 太字にしない */
-      fill: rgba(17,24,39,.65); /* 少し薄め */
-    }
-
-    @media (prefers-color-scheme: dark){
-      .hourLabel{
-        /* ライト表示固定 */
-        fill: rgba(17,24,39,.65);
+    /* ── 横長で高さが低い画面：円と数字を横に並べる ───── */
+    @media (orientation: landscape) and (max-height: 560px){
+      .wrap{
+        --dial: clamp(200px, min(78dvh, 46vw), 380px);
+        grid-template-areas:
+          "dial head"
+          "dial readout";
+        grid-template-rows: auto 1fr;
+        column-gap: clamp(24px, 5vw, 56px);
+        align-items: start;
+        padding: 0;
+        background: none;
+        border: 0;
+        box-shadow: none;
+      }
+      .head{ align-self: end; justify-self: start; margin-bottom: 14px; }
+      .readout{
+        width: clamp(240px, 38vw, 360px);
+        justify-items: start;
+        margin-top: 0;
       }
     }
   </style>
 </head>
 <body>
-<div class="wrap">
-  <div class="clock"><span id="today"></span><span class="now" id="now"></span></div>
+<main class="wrap">
+  <h1 class="sr-only">24h Day Timer</h1>
 
-  <svg viewBox="0 0 200 200" aria-label="24h dial">
+  <p class="head"><time id="today"></time><time id="now"></time></p>
+
+  <svg class="dial" id="dial" viewBox="-14 -14 228 228" role="img" aria-label="24 時間の円グラフ">
     <defs>
       <filter id="soft" x="-20%" y="-20%" width="140%" height="140%">
-        <feDropShadow dx="0" dy="6" stdDeviation="10" flood-color="var(--softFlood)"/>
-      </filter>
-
-      <linearGradient id="baseGrad" x1="0" y1="0" x2="0" y2="1">
-        <stop offset="0%" stop-color="var(--baseTop)"/>
-        <stop offset="100%" stop-color="var(--baseBottom)"/>
-      </linearGradient>
-
-      <filter id="glow" x="-30%" y="-30%" width="160%" height="160%">
-        <feGaussianBlur stdDeviation="2.4" result="b"/>
-        <feColorMatrix in="b" type="matrix"
-          values="1 0 0 0 0
-                  0 1 0 0 0
-                  0 0 1 0 0
-                  0 0 0 .55 0" result="g"/>
-        <feMerge>
-          <feMergeNode in="g"/>
-          <feMergeNode in="SourceGraphic"/>
-        </feMerge>
+        <feDropShadow dx="0" dy="5" stdDeviation="7" flood-color="oklch(0.3 0.04 260)" flood-opacity="0.10"/>
       </filter>
     </defs>
 
-    <!-- ベース -->
-    <circle cx="100" cy="100" r="86" fill="url(#baseGrad)" filter="url(#soft)"/>
-    <circle cx="100" cy="100" r="80" fill="var(--baseTop)" stroke="var(--cardBorder)" stroke-width="1"/>
+    <circle class="plate-shadow" cx="100" cy="100" r="86" filter="url(#soft)"/>
+    <circle class="plate" cx="100" cy="100" r="80"/>
+    <circle class="track" cx="100" cy="100" r="70"/>
 
-    <!-- トラック -->
-    <circle cx="100" cy="100" r="70" fill="none" stroke="var(--track)" stroke-width="14"/>
+    <!-- 経過した時間（右回りに増える）。今の時刻の色 1 色で塗る -->
+    <path id="elapsedSector"></path>
 
-    <!-- 経過扇形（右回りで増える） -->
-    <path id="elapsedSector" fill="var(--accent)" opacity="0.95" filter="url(#glow)"></path>
-
-    <!-- うっすら縁取り -->
-    <circle id="accentEdgeRing" cx="100" cy="100" r="70" fill="none" stroke="var(--accentEdge)" stroke-width="14"/>
-
-    <!-- 目盛り・ラベル -->
     <g id="ticks"></g>
     <g id="labels"></g>
 
-    <!-- 境界針 -->
-    <line id="hand" x1="100" y1="100" x2="100" y2="28"
-          stroke="var(--hand)" stroke-width="3.2" stroke-linecap="round"/>
-
-    <!-- 中心ノブ -->
-    <circle cx="100" cy="100" r="9" fill="var(--knobFill)"/>
-    <circle cx="100" cy="100" r="5" fill="var(--knobHighlight)"/>
+    <!-- 現在時刻の位置 -->
+    <line class="hand-halo" id="handHalo" x1="100" y1="100" x2="100" y2="100"/>
+    <line class="hand" id="hand" x1="100" y1="100" x2="100" y2="100"/>
   </svg>
 
-  <div class="meta">
-    <div class="time" id="remaining"></div>
-    <div class="pct" id="pct"></div>
+  <div class="readout">
+    <p class="remaining">
+      <span class="remaining-label">残り</span>
+      <span class="remaining-time" id="remainTime"></span>
+    </p>
+    <p class="elapsed">今日の <strong id="elapsedPct"></strong> が経過</p>
+
+    <div class="legend" id="legend" role="img">
+      <div class="legend-bar" id="legendBar" aria-hidden="true">
+        <span class="legend-future" id="legendFuture"></span>
+        <span class="legend-now" id="legendNow"></span>
+      </div>
+      <div class="legend-scale" aria-hidden="true">
+        <span class="at-start">0:00</span>
+        <span class="at-end">24:00</span>
+      </div>
+    </div>
+
+    <button class="wake" id="wake" type="button" aria-pressed="false" hidden>画面をつけたままにする</button>
   </div>
-</div>
+</main>
 
 <script>
-  const elapsedSector = document.getElementById("elapsedSector");
-  const ticksG = document.getElementById("ticks");
-  const labelsG = document.getElementById("labels");
-  const hand = document.getElementById("hand");
-
-  const remainingEl = document.getElementById("remaining");
-  const pctEl = document.getElementById("pct");
-  const todayEl = document.getElementById("today");
-  const nowEl = document.getElementById("now");
+  const SVG_NS = "http://www.w3.org/2000/svg";
+  const cx = 100, cy = 100;
+  const R_FILL = 70;          // 経過扇形の半径
+  const R_LABEL = 94;         // 時刻ラベル（円の外側に置き、塗りと重ならない）
+  const START_DEG = -90;      // 0:00 を真上に
   const weekdays = ["日","月","火","水","木","金","土"];
 
-  const cx = 100, cy = 100;
-  const rOuter = 70;
-  const startAngle = -90;     // 12時
-  const totalHours = 24;
+  const $ = (id) => document.getElementById(id);
+  const dial = $("dial");
+  const sector = $("elapsedSector");
+  const hand = $("hand");
+  const handHalo = $("handHalo");
+  const legend = $("legend");
+  const legendBar = $("legendBar");
+  const legendNow = $("legendNow");
+  const legendFuture = $("legendFuture");
 
-  function pad(n){ return String(n).padStart(2,"0"); }
+  const pad = (n) => String(n).padStart(2, "0");
+  const fmtHM = (h, m) => `${h}:${pad(m)}`;
 
-  // 画面座標はyが下向きなので、角度を増やすと時計回りになる
-  function polarToXY(cx, cy, r, deg){
-    const rad = (deg * Math.PI) / 180;
+  function polar(r, deg){
+    const rad = deg * Math.PI / 180;
     return { x: cx + r * Math.cos(rad), y: cy + r * Math.sin(rad) };
   }
 
-  // 中心から塗る円扇形
-  function sectorPath(cx, cy, r, startDeg, endDeg){
-    if (endDeg <= startDeg) return "";
-    const delta = endDeg - startDeg;
-    const largeArc = delta > 180 ? 1 : 0;
-    const p1 = polarToXY(cx, cy, r, startDeg);
-    const p2 = polarToXY(cx, cy, r, endDeg);
-    return [
-      `M ${cx} ${cy}`,
-      `L ${p1.x} ${p1.y}`,
-      `A ${r} ${r} 0 ${largeArc} 1 ${p2.x} ${p2.y}`,
-      `Z`
-    ].join(" ");
+  function sectorPath(r, a0, a1){
+    if (a1 <= a0) return "";
+    if (a1 - a0 >= 359.999) a1 = a0 + 359.999;
+    const p0 = polar(r, a0), p1 = polar(r, a1);
+    const large = (a1 - a0) > 180 ? 1 : 0;
+    return `M ${cx} ${cy} L ${p0.x} ${p0.y} A ${r} ${r} 0 ${large} 1 ${p1.x} ${p1.y} Z`;
   }
 
-  function setHandAngle(deg){
-    const tip = polarToXY(cx, cy, 72, deg);
-    hand.setAttribute("x2", tip.x);
-    hand.setAttribute("y2", tip.y);
-  }
+  const hourDeg = (h) => START_DEG + 360 * (h / 24);
 
-  // 残り割合に応じて色を変更（シンプル：段階的）
-  function applyAccentByRemaining(remainingRatio){
-    // 0:00〜8:30 までは “最初の色” のまま固定し、
-    // そこから 8:30〜24:00 を 10分割して段階的に変化させる。
-    // remainingRatio は「次の0:00までの残り」の比率（1.0->0.0）なので、
-    // 8:30時点の remainingRatio = (24 - 8.5) / 24 = 15.5 / 24。
-    const stopRatio = 15.5 / 24; // 0.645833...
-
-    const initialAccent = "#93c5fd";
-    const initialEdge = "rgba(59,130,246,.18)";
-
-    // 最初の区間は固定
-    if (remainingRatio >= stopRatio) {
-      document.documentElement.style.setProperty("--accent", initialAccent);
-      document.documentElement.style.setProperty("--accentEdge", initialEdge);
-      return;
-    }
-
-    // 8:30〜24:00 の間を10段階にする（直後が idx=0、終盤が idx=9）
-    const segs = 10;
-    const t = (stopRatio - remainingRatio) / stopRatio; // 0 -> 1
-    const idx = Math.min(segs - 1, Math.max(0, Math.floor(t * segs)));
-
-    // 色の流れ：青 -> 紫 -> ピンク -> オレンジ -> 赤橙
-    const palette = [
-      { accent: "#60a5fa", edge: "rgba(37,99,235,.24)" }, // 青
-      { accent: "#3b82f6", edge: "rgba(29,78,216,.28)" }, // 青濃い
-      { accent: "#2563eb", edge: "rgba(29,78,216,.30)" }, // ブルー
-      { accent: "#6366f1", edge: "rgba(79,70,229,.26)" }, // 藍
-      { accent: "#7c3aed", edge: "rgba(109,40,217,.26)" }, // 紫
-      { accent: "#a78bfa", edge: "rgba(124,58,237,.24)" }, // 薄紫
-      { accent: "#d946ef", edge: "rgba(217,70,239,.22)" }, // ピンク寄り
-      { accent: "#fb7185", edge: "rgba(244,63,94,.20)" }, // ローズ
-      { accent: "#fdba74", edge: "rgba(249,115,22,.24)" }, // アンバー
-      { accent: "#f97316", edge: "rgba(249,115,22,.32)" }, // 赤橙
-    ];
-
-    const { accent, edge } = palette[idx];
-
-    document.documentElement.style.setProperty("--accent", accent);
-    document.documentElement.style.setProperty("--accentEdge", edge);
-  }
-
-  // 目盛り：1時間ごと。強目盛り：6時間ごと。
-  // ラベル：3時間ごと（0,3,6,9,12,15,18,21）
-  function buildDial(){
-    const tickR1 = 78;
-    const tickR2Small = 71;
-    const tickR2Strong = 66;
-    const labelR = 54;
-
-    for(let h=0; h<totalHours; h++){
-      const deg = startAngle + (360 * (h / totalHours));
-      const p1 = polarToXY(cx, cy, tickR1, deg);
-
-      const isStrong = (h % 6 === 0);
-      const p2 = polarToXY(cx, cy, isStrong ? tickR2Strong : tickR2Small, deg);
-
-      const line = document.createElementNS("http://www.w3.org/2000/svg","line");
+  // ── 目盛りとラベル ───────────────────
+  (function buildDial(){
+    const ticks = $("ticks"), labels = $("labels");
+    for (let h = 0; h < 24; h++){
+      const deg = hourDeg(h);
+      const strong = h % 6 === 0;
+      const p1 = polar(78, deg), p2 = polar(strong ? 66 : 71, deg);
+      const line = document.createElementNS(SVG_NS, "line");
       line.setAttribute("x1", p1.x); line.setAttribute("y1", p1.y);
       line.setAttribute("x2", p2.x); line.setAttribute("y2", p2.y);
-      line.setAttribute("stroke", isStrong ? "var(--tickStrong)" : "var(--tick)");
-      line.setAttribute("stroke-width", isStrong ? "2.2" : "1.2");
-      line.setAttribute("stroke-linecap","round");
-      ticksG.appendChild(line);
+      line.setAttribute("class", strong ? "tick is-strong" : "tick");
+      ticks.appendChild(line);
 
-      // 3時間ごとに数字
       if (h % 3 === 0){
-        const lp = polarToXY(cx, cy, labelR, deg);
-        const text = document.createElementNS("http://www.w3.org/2000/svg","text");
+        const lp = polar(R_LABEL, deg);
+        const text = document.createElementNS(SVG_NS, "text");
         text.setAttribute("x", lp.x);
-        text.setAttribute("y", lp.y + 4);
-        text.setAttribute("text-anchor","middle");
-        text.setAttribute("class","hourLabel");
-        text.setAttribute("font-weight", (h % 6 === 0) ? "700" : "400");
+        text.setAttribute("y", lp.y);
+        text.setAttribute("text-anchor", "middle");
+        text.setAttribute("dominant-baseline", "central");
+        text.setAttribute("class", strong ? "hour-label is-cardinal" : "hour-label");
         text.textContent = String(h);
-        labelsG.appendChild(text);
+        labels.appendChild(text);
       }
     }
-  }
-  buildDial();
+  })();
 
-  let lastSec = -1;
-  let lastAccentUpdateAt = 0;
-  let lastDayKey = "";
-  let endMs = 0;
-
-  function tick(){
-    const nowMs = Date.now();
-    const now = new Date(nowMs);
-    const nowPerf = (typeof performance !== "undefined") ? performance.now() : Date.now();
-
-    // 今日の終わり（明日0:00）
-    const dayKey = now.toDateString();
-    if (dayKey !== lastDayKey) {
-      const end = new Date(now);
-      end.setDate(now.getDate() + 1);
-      end.setHours(0,0,0,0);
-      endMs = end.getTime();
-      lastDayKey = dayKey;
+  // ── 下の帯：一日の色の流れを 1 本のグラデーションに ─────
+  // 夜用・昼用で塗る色が違うので、配色が切り替わったときに作り直す
+  function paintLegend(night){
+    const stops = [];
+    for (let m = 0; m <= 24 * 60; m += 20){
+      stops.push(`${oklch(fillFor(colorAt(m / 60), night))} ${(m / (24 * 60) * 100).toFixed(2)}%`);
     }
-
-    const totalMs = 24 * 60 * 60 * 1000;
-    const remainingMs = Math.max(0, endMs - nowMs);
-    const remainingRatio = remainingMs / totalMs;
-    const elapsedRatio = 1 - remainingRatio;
-
-    // 色を更新（アクセントだけ間引き）
-    if (nowPerf - lastAccentUpdateAt > 120) {
-      applyAccentByRemaining(remainingRatio);
-      lastAccentUpdateAt = nowPerf;
-    }
-
-    const hrs = Math.floor(remainingMs / 3600000);
-    const mins = Math.floor((remainingMs % 3600000) / 60000);
-    const secs = Math.floor((remainingMs % 60000) / 1000);
-
-    // 右回りで「経過」が増える
-    const endAngle = startAngle + 360 * elapsedRatio;
-    elapsedSector.setAttribute("d", sectorPath(cx, cy, rOuter, startAngle, endAngle));
-    setHandAngle(endAngle);
-
-    // テキストは秒境界で更新（表示のちらつきを抑える）
-    if (secs !== lastSec) {
-      lastSec = secs;
-      const remainingStr = `${pad(hrs)}:${pad(mins)}:${pad(secs)}`;
-      const remainPct = remainingRatio * 100;
-      const elapsedPct = elapsedRatio * 100;
-      remainingEl.textContent = `残り ${remainingStr}`;
-      pctEl.textContent = `残り ${remainPct.toFixed(2)}% / 経過 ${elapsedPct.toFixed(2)}%`;
-      todayEl.textContent = `${now.getMonth() + 1}/${now.getDate()} (${weekdays[now.getDay()]})`;
-      nowEl.textContent = `${pad(now.getHours())}:${pad(now.getMinutes())}:${pad(now.getSeconds())}`;
-    }
-
-    requestAnimationFrame(tick);
+    legendBar.style.setProperty("--sky", `linear-gradient(to right, ${stops.join(", ")})`);
   }
 
-  tick();
+  // ── 描画 ─────────────────────────
+  let lastNight = null, lastMinuteKey = "";
+
+  function render(){
+    const now = new Date();
+    const start = new Date(now.getFullYear(), now.getMonth(), now.getDate());
+    const end = new Date(now.getFullYear(), now.getMonth(), now.getDate() + 1);
+    const totalMs = end - start;                      // 夏時間の日も正しく扱う
+    const remainingMs = Math.max(0, end - now);
+    const ratio = Math.min(1, (now - start) / totalMs);
+
+    const phase = applyPhase(now);
+    if (phase.night !== lastNight){
+      paintLegend(phase.night);
+      lastNight = phase.night;
+    }
+
+    // 円グラフ
+    const a1 = START_DEG + 360 * ratio;
+    sector.setAttribute("d", sectorPath(R_FILL, START_DEG, a1));
+    const h0 = polar(61, a1), h1 = polar(83, a1);
+    for (const el of [hand, handHalo]){
+      el.setAttribute("x1", h0.x); el.setAttribute("y1", h0.y);
+      el.setAttribute("x2", h1.x); el.setAttribute("y2", h1.y);
+    }
+
+    // 残り時間
+    const totalSec = Math.floor(remainingMs / 1000);
+    const rh = Math.floor(totalSec / 3600);
+    const rm = Math.floor((totalSec % 3600) / 60);
+    const rs = totalSec % 60;
+    $("remainTime").textContent = `${rh}:${pad(rm)}:${pad(rs)}`;
+
+    // 経過の割合（小数点第 1 位まで。切り捨てなので 100.0% は 0:00 ちょうどだけ）
+    const pct = (Math.floor(ratio * 1000) / 10).toFixed(1);
+    $("elapsedPct").textContent = `${pct}%`;
+
+    // 現在時刻（秒まで）
+    const clock = $("now");
+    clock.textContent = `${now.getHours()}:${pad(now.getMinutes())}:${pad(now.getSeconds())}`;
+    clock.dateTime = `${pad(now.getHours())}:${pad(now.getMinutes())}:${pad(now.getSeconds())}`;
+
+    // 凡例の現在位置
+    legendNow.style.left = `${ratio * 100}%`;
+    legendFuture.style.left = `${ratio * 100}%`;
+
+    // 分が変わったときだけ更新するもの
+    const minuteKey = `${now.getDate()}-${now.getHours()}-${now.getMinutes()}`;
+    if (minuteKey !== lastMinuteKey){
+      lastMinuteKey = minuteKey;
+      const today = $("today");
+      today.textContent = `${now.getMonth() + 1}/${now.getDate()} (${weekdays[now.getDay()]})`;
+      today.dateTime = `${now.getFullYear()}-${pad(now.getMonth() + 1)}-${pad(now.getDate())}`;
+
+      document.title = `残り ${fmtHM(rh, rm)} · 24h Day Timer`;
+      dial.setAttribute("aria-label",
+        `24 時間の円グラフ。今日の ${pct}% が経過し、残りは ${rh} 時間 ${rm} 分です。`);
+      legend.setAttribute("aria-label", `一日の色の移り変わり。今は「${phase.name}」の色です。`);
+    }
+  }
+
+  let timer = 0;
+  function loop(){
+    render();
+    clearTimeout(timer);
+    // 秒の切り替わりに合わせて 1 秒ごとに更新（毎フレーム描き直さない）
+    timer = setTimeout(loop, 1000 - (Date.now() % 1000) + 8);
+  }
+  loop();
+  requestAnimationFrame(() => requestAnimationFrame(() => {
+    document.documentElement.classList.add("is-ready");
+  }));
+
+  // ── 画面をつけたままにする（Screen Wake Lock） ─────
+  const wakeBtn = $("wake");
+  let wakeLock = null;
+  let wantWake = false;
+
+  async function acquireWake(){
+    try {
+      wakeLock = await navigator.wakeLock.request("screen");
+      wakeLock.addEventListener("release", () => {
+        wakeLock = null;
+        if (!wantWake) wakeBtn.setAttribute("aria-pressed", "false");
+      });
+      wakeBtn.setAttribute("aria-pressed", "true");
+    } catch (err) {
+      wantWake = false;
+      wakeBtn.setAttribute("aria-pressed", "false");
+      wakeBtn.textContent = "この環境では画面をつけたままにできません";
+      wakeBtn.disabled = true;
+    }
+  }
+
+  if ("wakeLock" in navigator){
+    wakeBtn.hidden = false;
+    wakeBtn.addEventListener("click", async () => {
+      if (wantWake){
+        wantWake = false;
+        wakeBtn.setAttribute("aria-pressed", "false");
+        if (wakeLock) await wakeLock.release();
+      } else {
+        wantWake = true;
+        await acquireWake();
+      }
+    });
+  }
+
+  document.addEventListener("visibilitychange", () => {
+    if (document.visibilityState !== "visible") return;
+    loop();
+    if (wantWake && !wakeLock) acquireWake();
+  });
 </script>
 </body>
 </html>
